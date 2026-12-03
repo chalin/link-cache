@@ -25,7 +25,7 @@ import {
   formatStats,
   runOps,
 } from './index.mjs';
-import { tsToWhen } from '../lib/cache.mjs';
+import { serializeOwned, tsToWhen } from '../lib/cache.mjs';
 
 const DAY = 86400;
 const NOW = 1_000_000_000; // fixed reference epoch (seconds)
@@ -168,7 +168,8 @@ test('computeStats summarizes counts, extremes and an adaptive histogram', () =>
   const { entries } = parseCache(SAMPLE);
   const s = computeStats(entries, { now: NOW });
   assert.equal(s.count, 5, 'every entry counted');
-  assert.equal(s.oldest.ageDays, 400, 'oldest age in days');
+  assert.equal(s.oldest.noExpiry.ageDays, 400, 'oldest age in days');
+  assert.equal(s.oldest.withExpiry, null, 'a CSV entry never has an expiry');
   assert.equal(s.newest.ageDays, 0, 'newest age in days');
   assert.deepEqual(
     s.byStatus,
@@ -200,6 +201,151 @@ test('formatStats reports the prune delta when entries were pruned', () => {
   const out = formatStats(s, { now: NOW });
   assert.match(out, /Pruned:\s*2/, 'pruned count shown');
   assert.match(out, /5 → 3/, 'before and after totals shown');
+});
+
+// A cache mixing entries without `expires` (ages 0 and 3 days) and with it:
+// held 364 days, held 0 days, lapsed, and `never`.
+const owned = (url, ageDays, via, expires) => ({
+  url,
+  result: 200,
+  ts: NOW - ageDays * DAY,
+  via,
+  expires,
+});
+const EXPIRY_CACHE = serializeOwned({
+  entries: [
+    owned('https://m1.example/', 0, 'lychee'),
+    owned('https://m2.example/', 3, 'lychee'),
+    owned('https://m3.example/', 10, 'manual', '2002-09-09'),
+    owned('https://m4.example/', 20, 'manual', '2001-09-10'),
+    owned('https://m5.example/', 30, 'manual', '2001-09-01'),
+    owned('https://m6.example/', 40, 'manual', 'never'),
+  ],
+});
+
+const summaryOf = (parsed, opts = {}) =>
+  runOps(parsed, [{ kind: 'summary' }], { now: NOW, ...opts }).output;
+
+// The summary's lines under a top-level `- LABEL` item, indentation stripped.
+const section = (out, label) => {
+  const lines = out.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(`- ${label}`));
+  assert.notEqual(at, -1, `section ${label} present`);
+  const rows = [];
+  for (const l of lines.slice(at + 1)) {
+    if (!l.startsWith('  ')) break;
+    rows.push(l.trim().replace(/^- /, ''));
+  }
+  return rows;
+};
+
+// Row counts keyed by label, from `LABEL  COUNT` rows.
+const counts = (rows) =>
+  Object.fromEntries(rows.map((r) => r.split(/\s{2,}|\s(?=\d+$)/)));
+
+test('summary is a Markdown list in the specified section order', () => {
+  const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }));
+  assert.match(out, /^- Entries: 6$/m, 'the list opens with Entries');
+  assert.ok(
+    out.split('\n').every((l) => /^( {2})*- \S/.test(l)),
+    'every line is a `-` list item at a two-space depth',
+  );
+  assert.ok(!out.includes('Link cache'), 'no title item');
+  const tops = out.split('\n').filter((l) => l.startsWith('- '));
+  assert.deepEqual(
+    tops.map((l) => l.slice(2).split(':')[0]),
+    [
+      'Entries',
+      'Newest',
+      'Oldest',
+      'Result',
+      'Via',
+      'Age (without expiry)',
+      'With expiry, held for',
+    ],
+    'top-level items in order',
+  );
+});
+
+test('summary splits Oldest by whether the entry has an expiry', () => {
+  const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }));
+  const [withExpiry, noExpiry] = section(out, 'Oldest');
+  assert.match(withExpiry, /^With expiry: .* \(40 days ago\)$/, 'with expiry');
+  assert.match(noExpiry, /^No expiry:\s+.* \(3 days ago\)$/, 'no expiry');
+  assert.match(
+    out,
+    /^- Newest:\s+\d{4}-\d{2}-\d{2} .* \(0 days ago\)$/m,
+    'Newest spans all entries',
+  );
+});
+
+test('summary Age histogram counts only entries without an expiry', () => {
+  const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }));
+  const age = section(out, 'Age (without expiry)');
+  assert.deepEqual(
+    age.map((r) => r.split(/\s+/)),
+    [
+      ['0–1d', '1'],
+      ['1–2d', '0'],
+      ['2–3d', '0'],
+      ['3–4d', '1'],
+      ['≥4d', '0'],
+    ],
+    'two entries, at ages 0 and 3',
+  );
+});
+
+test('summary held-for counts time left, with lapsed and never rows', () => {
+  const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }));
+  const held = section(out, 'With expiry, held for').map((r) => r.split(/\s+/));
+  assert.deepEqual(
+    held.map((r) => r[0]),
+    ['lapsed', '0–73d', '73–146d', '146–219d', '219–292d', '≥292d', 'never'],
+    'lapsed first, five day buckets, never last',
+  );
+  assert.deepEqual(
+    held.map((r) => r[1]),
+    ['1', '1', '0', '0', '0', '1', '1'],
+    'lapsed 1; held 0d and 364d in the first and last bucket; never 1',
+  );
+});
+
+test('summary prints every section when a side is empty', () => {
+  for (const out of [
+    summaryOf(parseCache(SAMPLE)),
+    summaryOf(parseOwnedCache('{}\n', { now: NOW })),
+  ]) {
+    const [withExpiry] = section(out, 'Oldest');
+    assert.match(withExpiry, /^With expiry:\s+none$/, 'no entry has expiry');
+    const held = section(out, 'With expiry, held for');
+    assert.equal(held.length, 7, 'lapsed, five buckets, never');
+    assert.ok(
+      held.every((r) => /\s0$/.test(r)),
+      'every held-for row counts zero',
+    );
+    assert.equal(
+      section(out, 'Age (without expiry)').length,
+      5,
+      'five age buckets',
+    );
+  }
+  const empty = summaryOf(parseOwnedCache('{}\n', { now: NOW }));
+  assert.match(empty, /^- Entries: 0$/m, 'an empty cache counts zero');
+  assert.match(empty, /^- Newest:\s+none$/m, 'an empty cache has no newest');
+  assert.deepEqual(section(empty, 'Via'), ['none'], 'empty Via says none');
+});
+
+test('summary under --match can select only one side', () => {
+  const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }), {
+    match: /m6\./,
+  });
+  assert.match(out, /^- Entries: 1$/m, 'one entry in scope');
+  assert.match(
+    section(out, 'Oldest')[1],
+    /^No expiry:\s+none$/,
+    'no-expiry none',
+  );
+  assert.equal(counts(section(out, 'With expiry, held for')).never, '1');
 });
 
 // --- runOps (ordered execution) ---

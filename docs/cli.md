@@ -104,6 +104,41 @@ The cache inspector and pruner, for the owned file (the default when present) or
 a legacy CSV. Its `--help` covers the operations; how the refresh lane uses a
 prune is in [Operating model](operating-model.md#two-lanes).
 
+`--summary` (the default with no options) prints a Markdown list, so it pastes
+into a PR description or an Actions step summary. Entries with an `expires` are
+reported apart from the rest: the age histogram counts only entries without one,
+and a second histogram shows how many days the others still hold (`lapsed` and
+`never` are counted on their own rows). Every item always prints; an empty one
+shows `none` or zero counts. Example:
+
+```text
+- Entries: 1135
+- Newest:  2026-12-02 21:48:13 EST (0 days ago)
+- Oldest:
+  - With expiry: 2026-10-08 06:07:11 EDT (56 days ago)
+  - No expiry:   2026-12-02 21:15:30 EST (0 days ago)
+- Result:
+  - 200   1133
+  - 206   2
+- Via:
+  - lychee  1132
+  - manual  3
+- Age (without expiry):
+  - 0–1d  1132
+  - 1–2d  0
+  - 2–3d  0
+  - 3–4d  0
+  - ≥4d   0
+- With expiry, held for:
+  - lapsed    0
+  - 0–110d    2
+  - 110–220d  0
+  - 220–330d  0
+  - 330–440d  0
+  - ≥440d     1
+  - never     0
+```
+
 ## `refcache`
 
 Deprecated alias of `link-cache`: it prints a warning and then behaves
