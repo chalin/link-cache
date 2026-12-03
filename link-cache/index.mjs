@@ -10,8 +10,10 @@ import { fileURLToPath } from 'node:url';
 import {
   CSV_FILE,
   DAY,
+  EXPIRES_NEVER,
   OWNED_FILE,
   csvUnquote,
+  expiryCutoff,
   hasLapsed,
   parseOwned,
   serializeOwned,
@@ -97,23 +99,25 @@ export function resolvePruneCount(spec, total) {
 
 // --- stats -----------------------------------------------------------------
 
-// Equal-width age histogram over 0..maxAge with an open-ended final bucket. The
-// width adapts to the data, so the split stays useful whether the cache spans a
+// Equal-width histogram over 0..max with an open-ended final bucket. The width
+// adapts to the data, so the split stays useful whether the values span a
 // couple of weeks or a year.
-function ageHistogram(ages, maxAgeDays) {
-  if (ages.length === 0) return [];
-  const width = Math.max(1, Math.ceil((maxAgeDays + 1) / BUCKET_COUNT));
+function histogram(days) {
+  const max = days.reduce((m, d) => Math.max(m, d), 0);
+  const width = Math.max(1, Math.ceil((max + 1) / BUCKET_COUNT));
   const buckets = Array.from({ length: BUCKET_COUNT }, (_, i) => {
     const lo = i * width;
     const last = i === BUCKET_COUNT - 1;
     return { label: last ? `≥${lo}d` : `${lo}–${lo + width}d`, count: 0 };
   });
-  for (const age of ages) {
-    const i = Math.max(0, Math.min(BUCKET_COUNT - 1, Math.floor(age / width)));
+  for (const d of days) {
+    const i = Math.max(0, Math.min(BUCKET_COUNT - 1, Math.floor(d / width)));
     buckets[i].count += 1;
   }
   return buckets;
 }
+
+const earlier = (ts, other) => (other === null || ts < other ? ts : other);
 
 export function computeStats(
   entries,
@@ -121,8 +125,11 @@ export function computeStats(
 ) {
   const statusCounts = new Map();
   const viaCounts = new Map();
-  const ages = [];
-  let oldestTs = null;
+  const ages = []; // entries without `expires`: days since checked
+  const held = []; // entries whose dated `expires` holds: days left
+  const oldestTs = { withExpiry: null, noExpiry: null };
+  let lapsed = 0;
+  let never = 0;
   let newestTs = null;
 
   for (const entry of entries) {
@@ -130,28 +137,37 @@ export function computeStats(
     if (entry.via !== undefined) {
       viaCounts.set(entry.via, (viaCounts.get(entry.via) ?? 0) + 1);
     }
-    if (oldestTs === null || entry.ts < oldestTs) oldestTs = entry.ts;
     if (newestTs === null || entry.ts > newestTs) newestTs = entry.ts;
-    ages.push(Math.floor((now - entry.ts) / DAY));
+
+    const expires = entry.src?.expires;
+    if (expires === undefined) {
+      oldestTs.noExpiry = earlier(entry.ts, oldestTs.noExpiry);
+      ages.push(Math.floor((now - entry.ts) / DAY));
+      continue;
+    }
+    oldestTs.withExpiry = earlier(entry.ts, oldestTs.withExpiry);
+    if (expires === EXPIRES_NEVER) never += 1;
+    else if (hasLapsed(expires, now)) lapsed += 1;
+    else held.push(Math.floor((expiryCutoff(expires) - now) / DAY));
   }
 
   const desc = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
-  const byStatus = [...statusCounts.entries()].sort(desc);
-  const byVia = [...viaCounts.entries()].sort(desc);
-
   const at = (ts) =>
     ts === null ? null : { ts, ageDays: Math.floor((now - ts) / DAY) };
-  const oldest = at(oldestTs);
 
   return {
     count: entries.length,
     malformed,
     pruned,
-    byStatus,
-    byVia,
-    oldest,
+    byStatus: [...statusCounts.entries()].sort(desc),
+    byVia: [...viaCounts.entries()].sort(desc),
     newest: at(newestTs),
-    ageBuckets: ageHistogram(ages, oldest ? oldest.ageDays : 0),
+    oldest: {
+      withExpiry: at(oldestTs.withExpiry),
+      noExpiry: at(oldestTs.noExpiry),
+    },
+    ageBuckets: histogram(ages),
+    held: { lapsed, buckets: histogram(held), never },
   };
 }
 
@@ -192,46 +208,42 @@ export function formatList(entries, n, { now = Date.now() / 1000 } = {}) {
   return [head, ...rows].join('\n');
 }
 
-export function formatStats(stats, { now = Date.now() / 1000, path } = {}) {
-  const lines = [];
-  lines.push(`Link cache${path ? `: ${path}` : ''}`);
-  lines.push(`  Entries: ${stats.count}`);
+export function formatStats(stats) {
+  const sub = (rows) => (rows.length ? rows : ['none']).map((r) => `  - ${r}`);
+  const counts = (pairs) => {
+    const w = Math.max(...pairs.map(([label]) => label.length));
+    return pairs.map(([label, n]) => `${label.padEnd(w)}  ${n}`);
+  };
+  const stamp = (at) =>
+    at ? `${localStamp(at.ts)} (${at.ageDays} days ago)` : 'none';
+  const { oldest, held } = stats;
+
+  const lines = [`- Entries: ${stats.count}`];
   if (stats.pruned) {
     const before = stats.count + stats.pruned;
-    lines.push(`  Pruned:  ${stats.pruned} (${before} → ${stats.count})`);
+    lines.push(`- Pruned:  ${stats.pruned} (${before} → ${stats.count})`);
   }
-  if (stats.malformed) lines.push(`  Malformed lines: ${stats.malformed}`);
-
-  if (stats.oldest && stats.newest) {
-    lines.push(
-      `  Oldest:  ${localStamp(stats.oldest.ts)} (${stats.oldest.ageDays} days ago)`,
-    );
-    lines.push(
-      `  Newest:  ${localStamp(stats.newest.ts)} (${stats.newest.ageDays} days ago)`,
-    );
-  }
-
-  lines.push('  Result:');
-  for (const [status, n] of stats.byStatus) {
-    lines.push(`    ${status.padEnd(5)} ${n}`);
-  }
-
-  if (stats.byVia?.length) {
-    lines.push('  Via:');
-    const w = Math.max(...stats.byVia.map(([via]) => via.length));
-    for (const [via, n] of stats.byVia) {
-      lines.push(`    ${via.padEnd(w)}  ${n}`);
-    }
-  }
-
-  if (stats.ageBuckets.length) {
-    lines.push('  Age:');
-    const w = Math.max(...stats.ageBuckets.map((b) => b.label.length));
-    for (const { label, count } of stats.ageBuckets) {
-      lines.push(`    ${label.padEnd(w)}  ${count}`);
-    }
-  }
-
+  if (stats.malformed) lines.push(`- Malformed lines: ${stats.malformed}`);
+  lines.push(
+    `- Newest:  ${stamp(stats.newest)}`,
+    '- Oldest:',
+    `  - With expiry: ${stamp(oldest.withExpiry)}`,
+    `  - No expiry:   ${stamp(oldest.noExpiry)}`,
+    '- Result:',
+    ...sub(stats.byStatus.map(([status, n]) => `${status.padEnd(5)} ${n}`)),
+    '- Via:',
+    ...sub(stats.byVia.length ? counts(stats.byVia) : []),
+    '- Age (without expiry):',
+    ...sub(counts(stats.ageBuckets.map((b) => [b.label, b.count]))),
+    '- With expiry, held for:',
+    ...sub(
+      counts([
+        ['lapsed', held.lapsed],
+        ...held.buckets.map((b) => [b.label, b.count]),
+        ['never', held.never],
+      ]),
+    ),
+  );
   return lines.join('\n');
 }
 
@@ -243,7 +255,7 @@ export function formatStats(stats, { now = Date.now() / 1000, path } = {}) {
 export function runOps(
   parsed,
   ops,
-  { now = Date.now() / 1000, path, match = null } = {},
+  { now = Date.now() / 1000, match = null } = {},
 ) {
   const removed = new Set();
   let pruned = 0;
@@ -278,7 +290,7 @@ export function runOps(
         malformed: parsed.malformed,
         pruned,
       });
-      out.push(formatStats(stats, { now, path }));
+      out.push(formatStats(stats));
     }
   }
 
@@ -383,7 +395,8 @@ pruning (a prune drops rows marked \`(lapsed)\` first and spares the other
                         rewrite; entries whose expires holds are exempt
                         (\`--prune 0\` drops lapsed entries only; a prune also
                         writes back any normalization the read applied)
-  -s, --summary         print a summary (counts, ages, result, via, histogram)
+  -s, --summary         print a Markdown summary (counts, newest and oldest,
+                        result, via, age and held-for histograms)
   -h, --help            show this help
 
 With no options, prints the summary. A flag may not be repeated. A --match
@@ -429,7 +442,6 @@ export function main(argv) {
   const ops = args.ops.length ? args.ops : [{ kind: 'summary' }];
   const { output, writeText } = runOps(parsed, ops, {
     now,
-    path,
     match: args.match,
   });
 
