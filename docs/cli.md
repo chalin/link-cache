@@ -108,8 +108,9 @@ prune is in [Operating model](operating-model.md#two-lanes).
 into a PR description or an Actions step summary. Entries with an `expires` are
 reported apart from the rest: the age histogram counts only entries without one,
 and a second histogram shows how many days the others still hold (`lapsed` and
-`never` are counted on their own rows). Every item always prints; an empty one
-shows `none` or zero counts. Example:
+`never` are counted on their own rows). The sections in the example always
+print, an empty one showing `none` or zero counts; `Pruned` and
+`Malformed lines` appear only when nonzero. Example:
 
 ```text
 - Entries: 1135

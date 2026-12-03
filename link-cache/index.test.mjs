@@ -169,7 +169,7 @@ test('computeStats summarizes counts, extremes and an adaptive histogram', () =>
   const s = computeStats(entries, { now: NOW });
   assert.equal(s.count, 5, 'every entry counted');
   assert.equal(s.oldest.noExpiry.ageDays, 400, 'oldest age in days');
-  assert.equal(s.oldest.withExpiry, null, 'a CSV entry never has an expiry');
+  assert.equal(s.oldest.withExpiry, null, 'withExpiry stays null on CSV');
   assert.equal(s.newest.ageDays, 0, 'newest age in days');
   assert.deepEqual(
     s.byStatus,
@@ -245,12 +245,12 @@ const counts = (rows) =>
 
 test('summary is a Markdown list in the specified section order', () => {
   const out = summaryOf(parseOwnedCache(EXPIRY_CACHE, { now: NOW }));
-  assert.match(out, /^- Entries: 6$/m, 'the list opens with Entries');
+  assert.match(out, /^- Entries: 6$/m, 'list opens with Entries');
   assert.ok(
     out.split('\n').every((l) => /^( {2})*- \S/.test(l)),
     'every line is a `-` list item at a two-space depth',
   );
-  assert.ok(!out.includes('Link cache'), 'no title item');
+  assert.ok(!out.includes('Link cache'), 'title line absent');
   const tops = out.split('\n').filter((l) => l.startsWith('- '));
   assert.deepEqual(
     tops.map((l) => l.slice(2).split(':')[0]),
@@ -276,6 +276,28 @@ test('summary splits Oldest by whether the entry has an expiry', () => {
     out,
     /^- Newest:\s+\d{4}-\d{2}-\d{2} .* \(0 days ago\)$/m,
     'Newest spans all entries',
+  );
+});
+
+test('summary Newest includes an entry that has an expiry', () => {
+  // The age-0 entry has expires; the only no-expiry entry is older. A Newest
+  // that skipped expires would report 5 days, not 0.
+  const cache = serializeOwned({
+    entries: [
+      owned('https://new.example/', 0, 'manual', '2002-09-09'),
+      owned('https://old.example/', 5, 'lychee'),
+    ],
+  });
+  const out = summaryOf(parseOwnedCache(cache, { now: NOW }));
+  assert.match(
+    out,
+    /^- Newest:\s+\d{4}-\d{2}-\d{2} .* \(0 days ago\)$/m,
+    'Newest is the with-expiry entry',
+  );
+  assert.match(
+    section(out, 'Oldest')[1],
+    /^No expiry:\s+.* \(5 days ago\)$/,
+    'No expiry is the older entry',
   );
 });
 
@@ -316,7 +338,11 @@ test('summary prints every section when a side is empty', () => {
     summaryOf(parseOwnedCache('{}\n', { now: NOW })),
   ]) {
     const [withExpiry] = section(out, 'Oldest');
-    assert.match(withExpiry, /^With expiry:\s+none$/, 'no entry has expiry');
+    assert.match(
+      withExpiry,
+      /^With expiry:\s+none$/,
+      'With expiry line is none',
+    );
     const held = section(out, 'With expiry, held for');
     assert.equal(held.length, 7, 'lapsed, five buckets, never');
     assert.ok(
@@ -330,8 +356,8 @@ test('summary prints every section when a side is empty', () => {
     );
   }
   const empty = summaryOf(parseOwnedCache('{}\n', { now: NOW }));
-  assert.match(empty, /^- Entries: 0$/m, 'an empty cache counts zero');
-  assert.match(empty, /^- Newest:\s+none$/m, 'an empty cache has no newest');
+  assert.match(empty, /^- Entries: 0$/m, 'empty cache counts zero');
+  assert.match(empty, /^- Newest:\s+none$/m, 'empty cache newest is none');
   assert.deepEqual(section(empty, 'Via'), ['none'], 'empty Via says none');
 });
 

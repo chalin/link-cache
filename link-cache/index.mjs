@@ -101,7 +101,7 @@ export function resolvePruneCount(spec, total) {
 
 // Equal-width histogram over 0..max with an open-ended final bucket. The width
 // adapts to the data, so the split stays useful whether the values span a
-// couple of weeks or a year. No values still yields the empty buckets.
+// couple of weeks or a year.
 function histogram(days) {
   const max = days.reduce((m, d) => Math.max(m, d), 0);
   const width = Math.max(1, Math.ceil((max + 1) / BUCKET_COUNT));
@@ -208,8 +208,6 @@ export function formatList(entries, n, { now = Date.now() / 1000 } = {}) {
   return [head, ...rows].join('\n');
 }
 
-// A Markdown list, so the summary pastes into a PR comment or an Actions step
-// summary. Every item prints, empty or not.
 export function formatStats(stats) {
   const sub = (rows) => (rows.length ? rows : ['none']).map((r) => `  - ${r}`);
   const counts = (pairs) => {
