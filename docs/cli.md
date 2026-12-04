@@ -22,7 +22,7 @@ For GitHub installs, allow direct git dependencies in the project's `.npmrc`
 
 ```sh
 npm config set --location=project allow-git=root
-npm install --save-dev github:chalin/link-cache#semver:^0.6.0
+npm install --save-dev github:chalin/link-cache#semver:^0.6.1
 ```
 
 Commit the `.npmrc` change along with the dependency declaration and lockfile so
